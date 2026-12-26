@@ -1,0 +1,1568 @@
+"""
+Simulasi Usaha dan Energi pada Gerak Roller Coaster (2D)
+=======================================================
+Visualisasi fisika interaktif yang ceria, penuh warna, dan akurat secara numerik
+menggunakan NumPy dan Matplotlib (tanpa framework GUI eksternal).
+
+Konsep fisika:
+    - Ep = m * g * h
+    - Ek = 0.5 * m * v^2
+    - Em = Ep + Ek
+    - Gaya normal efektif: N = max(0, m * (g * cos(theta) + v^2 * kappa))
+    - Percepatan tangensial: a_t = -g * sin(theta) - mu * (N / m) * sign(v)
+    - Usaha gaya gesek: dW_gesek/dt = -mu * N * |v|
+    - Teorema usaha-energi: Em(t) = Em(0) + W_gesek(t)
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, Dict, List, Tuple
+
+import matplotlib
+import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import matplotlib.transforms as mtransforms
+import numpy as np
+from matplotlib.collections import LineCollection
+from matplotlib.widgets import Button, Slider
+
+
+# =============================================================================
+# KONFIGURASI UTAMA (Silakan ubah nilai di bawah sesuai keinginan Anda)
+# =============================================================================
+MASSA_KERETA = 500.0            # Massa total kereta + penumpang (kg)
+KECEPATAN_AWAL = 6.0            # Kecepatan awal di titik START (m/s)
+KOEF_GESEK = 0.03               # Koefisien gesek kinetik (mu >= 0)
+PANJANG_LINTASAN = 120.0        # Panjang horizontal lintasan L (m)
+BENTUK_LINTASAN_AWAL = "Pelangi Ceria"  # Pilihan: Pelangi Ceria, Ombak Naga, Lembah Permen, Bukit Kembar, Kustom
+
+GRAVITASI = 9.81                # Percepatan gravitasi (m/s^2)
+DT_FRAME = 1.0 / 30.0           # Interval waktu antar frame animasi (s)
+SKALA_WAKTU = 1.0               # 1.0 = waktu nyata
+MAKS_DT_SUBSTEP = 0.002         # Langkah maksimum integrasi RK4 (s)
+JEDA_LOOP_DETIK = 2.0           # Jeda singkat sebelum mengulang otomatis (s)
+V_EPS = 1e-3                    # Ambang kecepatan mendekati nol (m/s)
+TITIK_VISUAL_REL = 340          # Jumlah titik visual rel LineCollection (300-400 titik, ringan)
+JUMLAH_BAND_LANGIT = 18         # Jumlah pita gradasi langit axhspan (pengganti imshow)
+INTERVAL_UPDATE_TEKS = 3        # Update teks HUD & label batang energi tiap 3 frame
+
+
+# =============================================================================
+# DEFINISI BENTUK LINTASAN (Minimal 5 preset unik, termasuk Kustom)
+# =============================================================================
+def _lintasan_pelangi_ceria(u: np.ndarray) -> np.ndarray:
+    """Bukit peluncuran tinggi, lembah dalam, punuk ceria, dan finis mulus."""
+    return (
+        9.0
+        + 17.0 * np.exp(-((u - 0.00) / 0.145) ** 2)
+        - 5.0 * np.exp(-((u - 0.24) / 0.115) ** 2)
+        + 9.5 * np.exp(-((u - 0.48) / 0.110) ** 2)
+        - 3.8 * np.exp(-((u - 0.72) / 0.105) ** 2)
+        + 4.5 * np.exp(-((u - 0.88) / 0.090) ** 2)
+        + 0.8 * np.sin(2.0 * np.pi * u)
+    )
+
+
+def _lintasan_ombak_naga(u: np.ndarray) -> np.ndarray:
+    """Turunan naga diikuti tiga gelombang ritmis yang jelas dan seru."""
+    base = 7.2 + 18.8 * np.exp(-((u - 0.00) / 0.13) ** 2)
+    wave = (1.0 - 0.35 * u) * 5.0 * np.sin(4.5 * np.pi * u - 0.35 * np.pi)
+    envelope = np.sin(np.pi * np.clip((u - 0.08) / 0.92, 0.0, 1.0)) ** 1.05
+    return np.maximum(2.6, base + envelope * wave + 2.2 * np.exp(-((u - 1.0) / 0.07) ** 2))
+
+
+def _lintasan_lembah_permen(u: np.ndarray) -> np.ndarray:
+    """Lembah super dalam di antara puncak awal tinggi dan bukit permen di ujung."""
+    return (
+        4.2
+        + 22.8 * np.exp(-((u - 0.00) / 0.19) ** 2)
+        + 14.5 * np.exp(-((u - 0.74) / 0.16) ** 2)
+        - 1.8 * np.exp(-((u - 0.42) / 0.14) ** 2)
+        + 4.2 * np.exp(-((u - 1.00) / 0.11) ** 2)
+    )
+
+
+def _lintasan_bukit_kembar(u: np.ndarray) -> np.ndarray:
+    """Dua bukit besar kembar dengan lembah ceria di tengah dan kanan."""
+    return (
+        5.5
+        + 20.5 * np.exp(-((u - 0.00) / 0.14) ** 2)
+        + 16.0 * np.exp(-((u - 0.45) / 0.13) ** 2)
+        + 9.5 * np.exp(-((u - 0.80) / 0.11) ** 2)
+        + 3.0 * np.exp(-((u - 1.00) / 0.08) ** 2)
+        - 2.2 * np.exp(-((u - 0.23) / 0.09) ** 2)
+    )
+
+
+def _lintasan_kustom(u: np.ndarray) -> np.ndarray:
+    """
+    Preset Kustom — Anda bebas mengedit rumus ketinggian h(u) di bawah ini!
+    Parameter u adalah posisi horizontal ternormalisasi dari 0.0 (START) hingga 1.0 (FINISH).
+    Pastikan hasilnya tetap >= 2.0 meter agar lintasan tidak tenggelam di bawah tanah.
+    """
+    h = (
+        10.5
+        + 15.0 * np.exp(-((u - 0.00) / 0.15) ** 2)
+        - 5.8 * np.exp(-((u - 0.28) / 0.12) ** 2)
+        + 7.2 * np.exp(-((u - 0.56) / 0.11) ** 2)
+        + 2.4 * np.cos(4.0 * np.pi * u) * np.exp(-((u - 0.65) / 0.35) ** 2)
+        - 1.8 * np.exp(-((u - 0.86) / 0.08) ** 2)
+    )
+    return np.maximum(2.5, h)
+
+
+PRESET_LINTASAN: Dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    "Pelangi Ceria": _lintasan_pelangi_ceria,
+    "Ombak Naga": _lintasan_ombak_naga,
+    "Lembah Permen": _lintasan_lembah_permen,
+    "Bukit Kembar": _lintasan_bukit_kembar,
+    "Kustom": _lintasan_kustom,
+}
+NAMA_PRESET: List[str] = list(PRESET_LINTASAN.keys())
+
+
+# =============================================================================
+# GEOMETRI LINTASAN BERBASIS PANJANG BUSUR (AKURAT)
+# =============================================================================
+class TrackGeometry:
+    """Menyediakan pemetaan akurat s -> (x, y, theta, kappa) untuk lintasan 2D."""
+
+    def __init__(self, nama: str, panjang_L: float, n_samples: int = 2400) -> None:
+        self.nama = nama
+        self.func = PRESET_LINTASAN[nama]
+        self.L = float(panjang_L)
+
+        self.u_grid = np.linspace(0.0, 1.0, n_samples)
+        self.x_grid = self.L * self.u_grid
+        self.y_grid = self._eval_h(self.u_grid)
+
+        dy_du, d2y_du2 = self._eval_derivs(self.u_grid)
+        ds_du = np.hypot(self.L, dy_du)
+
+        # Panjang busur kumulatif dengan aturan trapesium
+        ds_seg = 0.5 * (ds_du[:-1] + ds_du[1:]) * np.diff(self.u_grid)
+        self.s_grid = np.concatenate(([0.0], np.cumsum(ds_seg)))
+        self.s_total = float(self.s_grid[-1])
+
+        # Simpan ds_du grid untuk konversi s -> u yang sangat cepat (tanpa np.interp berulang)
+        self.ds_du_grid = ds_du
+        self.du_grid = float(self.u_grid[1] - self.u_grid[0])
+        self.n_samples = n_samples
+
+        self.y_min = float(np.min(self.y_grid))
+        self.y_max = float(np.max(self.y_grid))
+        self.h_start = float(self.y_grid[0])
+        self.h_finish = float(self.y_grid[-1])
+
+    def _eval_h(self, u: np.ndarray | float) -> np.ndarray:
+        arr = np.asarray(u, dtype=float)
+        val = np.asarray(self.func(arr), dtype=float)
+        return np.maximum(1.5, val)
+
+    def _eval_derivs(self, u: np.ndarray | float) -> Tuple[np.ndarray, np.ndarray]:
+        """Turunan pertama & kedua akurat O(h^4) dengan finite difference pusat."""
+        du = 1e-4
+        h_m2 = self._eval_h(u - 2.0 * du)
+        h_m1 = self._eval_h(u - du)
+        h_0 = self._eval_h(u)
+        h_p1 = self._eval_h(u + du)
+        h_p2 = self._eval_h(u + 2.0 * du)
+
+        dy_du = (-h_p2 + 8.0 * h_p1 - 8.0 * h_m1 + h_m2) / (12.0 * du)
+        d2y_du2 = (-h_p2 + 16.0 * h_p1 - 30.0 * h_0 + 16.0 * h_m1 - h_m2) / (12.0 * du * du)
+        return dy_du, d2y_du2
+
+    def u_from_s(self, s: float) -> float:
+        """Konversi cepat panjang busur s -> parameter u dengan pencarian biner + interpolasi kubik lokal."""
+        if s <= 0.0:
+            return 0.0
+        if s >= self.s_total:
+            return 1.0
+
+        # Pencarian biner cepat pada array Python/NumPy
+        lo = 0
+        hi = self.n_samples - 1
+        s_grid = self.s_grid
+        while hi - lo > 1:
+            mid = (lo + hi) >> 1
+            if s_grid[mid] <= s:
+                lo = mid
+            else:
+                hi = mid
+
+        s0 = float(s_grid[lo])
+        s1 = float(s_grid[hi])
+        ds = s1 - s0
+        t = (s - s0) / ds if ds > 1e-15 else 0.0
+
+        # Interpolasi Hermite kubik untuk u(s) menggunakan du/ds = 1 / (ds/du)
+        m0 = ds / float(self.ds_du_grid[lo])
+        m1 = ds / float(self.ds_du_grid[hi])
+        t2 = t * t
+        t3 = t2 * t
+        h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        h10 = t3 - 2.0 * t2 + t
+        h01 = -2.0 * t3 + 3.0 * t2
+        h11 = t3 - t2
+
+        u0 = float(self.u_grid[lo])
+        u1 = float(self.u_grid[hi])
+        u = h00 * u0 + h10 * m0 + h01 * u1 + h11 * m1
+        return float(min(max(u, 0.0), 1.0))
+
+    def state_at_s(self, s: float) -> Tuple[float, float, float, float]:
+        """Mengembalikan (x, y, theta, kappa) pada panjang busur s."""
+        s_c = float(np.clip(s, 0.0, self.s_total))
+        u = self.u_from_s(s_c)
+        x = self.L * u
+        y = float(self._eval_h(u))
+        dy_du, d2y_du2 = self._eval_derivs(u)
+        dy_du_f = float(dy_du)
+        d2y_du2_f = float(d2y_du2)
+
+        ds_du = math.hypot(self.L, dy_du_f)
+        sin_t = dy_du_f / ds_du
+        cos_t = self.L / ds_du
+        theta = math.atan2(sin_t, cos_t)
+        # Kelengkungan bertanda: positif di lembah (cekung ke atas), negatif di puncak
+        kappa = (self.L * d2y_du2_f) / (ds_du ** 3)
+        return x, y, theta, kappa
+
+
+# =============================================================================
+# MESIN FISIKA USAHA & ENERGI (RK4 SUB-STEPPING)
+# =============================================================================
+class CoasterPhysics:
+    """Integrator RK4 berbasis panjang busur dengan gaya normal kelengkungan & gesekan."""
+
+    def __init__(
+        self,
+        track: TrackGeometry,
+        massa: float = MASSA_KERETA,
+        v0: float = KECEPATAN_AWAL,
+        mu: float = KOEF_GESEK,
+        g: float = GRAVITASI,
+    ) -> None:
+        self.track = track
+        self.m = float(massa)
+        self.v0 = float(v0)
+        self.mu = float(max(0.0, mu))
+        self.g = float(g)
+
+        self.reset()
+
+    def reset(self, track: TrackGeometry | None = None, v0: float | None = None, mu: float | None = None) -> None:
+        if track is not None:
+            self.track = track
+        if v0 is not None:
+            self.v0 = float(v0)
+        if mu is not None:
+            self.mu = float(max(0.0, mu))
+
+        self.t = 0.0
+        self.s = 0.0
+        self.v = float(self.v0)
+        self.w_gesek = 0.0
+        self.status = "Berjalan"
+        self.finished = False
+        self.stopped = False
+        self.reversed_once = False
+
+        _, h0, _, _ = self.track.state_at_s(0.0)
+        self.em0 = self.m * self.g * h0 + 0.5 * self.m * (self.v0 ** 2)
+
+        # Riwayat untuk grafik real-time
+        self.hist_t: List[float] = []
+        self.hist_ep: List[float] = []
+        self.hist_ek: List[float] = []
+        self.hist_em: List[float] = []
+        self.hist_w: List[float] = []
+        self.last_state: Dict[str, float] = {}
+        self._record_point()
+
+    def _compute_forces(self, s: float, v: float) -> Tuple[float, float, float, float, float]:
+        """Mengembalikan (sin_t, cos_t, kappa, N, a_t)."""
+        _, _, theta, kappa = self.track.state_at_s(s)
+        sin_t = math.sin(theta)
+        cos_t = math.cos(theta)
+        normal = max(0.0, self.m * (self.g * cos_t + (v * v) * kappa))
+
+        if abs(v) > V_EPS:
+            sgn = 1.0 if v > 0.0 else -1.0
+            a_t = -self.g * sin_t - self.mu * (normal / self.m) * sgn
+        else:
+            a_grav = -self.g * sin_t
+            a_fric_max = self.mu * max(0.0, self.g * cos_t)
+            if abs(a_grav) <= a_fric_max:
+                a_t = 0.0
+            else:
+                sgn_g = 1.0 if a_grav > 0.0 else -1.0
+                a_t = a_grav - a_fric_max * sgn_g
+
+        return sin_t, cos_t, kappa, normal, a_t
+
+    def _deriv(self, s: float, v: float, sign_hint: float) -> Tuple[float, float, float]:
+        """Menghitung (ds/dt, dv/dt, dW_gesek/dt) dengan arah tanda gesekan terkunci selama substep."""
+        _, _, theta, kappa = self.track.state_at_s(s)
+        sin_t = math.sin(theta)
+        cos_t = math.cos(theta)
+        normal = max(0.0, self.m * (self.g * cos_t + (v * v) * kappa))
+
+        a_t = -self.g * sin_t - self.mu * (normal / self.m) * sign_hint
+        dw_dt = -self.mu * normal * (v * sign_hint if sign_hint != 0.0 else abs(v))
+        return v, a_t, dw_dt
+
+    def _rk4_piece(self, s: float, v: float, w: float, dt: float, sign_hint: float) -> Tuple[float, float, float]:
+        k1s, k1v, k1w = self._deriv(s, v, sign_hint)
+        k2s, k2v, k2w = self._deriv(s + 0.5 * dt * k1s, v + 0.5 * dt * k1v, sign_hint)
+        k3s, k3v, k3w = self._deriv(s + 0.5 * dt * k2s, v + 0.5 * dt * k2v, sign_hint)
+        k4s, k4v, k4w = self._deriv(s + dt * k3s, v + dt * k3v, sign_hint)
+
+        s_new = s + (dt / 6.0) * (k1s + 2.0 * k2s + 2.0 * k3s + k4s)
+        v_new = v + (dt / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+        w_new = w + (dt / 6.0) * (k1w + 2.0 * k2w + 2.0 * k3w + k4w)
+        return s_new, v_new, w_new
+
+    def _substep(self, dt: float) -> None:
+        if self.finished or self.stopped or dt <= 0.0:
+            return
+
+        # Tangani kondisi diam / hampir diam (gesekan statis vs berbalik arah lembut)
+        if abs(self.v) <= V_EPS:
+            _, _, theta, _ = self.track.state_at_s(self.s)
+            a_grav = -self.g * math.sin(theta)
+            a_fric_max = self.mu * max(0.0, self.g * math.cos(theta))
+            if abs(a_grav) <= a_fric_max:
+                self.v = 0.0
+                self.stopped = True
+                self.status = "Berhenti (Gesekan)"
+                return
+            sign_hint = 1.0 if a_grav > 0.0 else -1.0
+            if sign_hint < 0.0:
+                self.reversed_once = True
+        else:
+            sign_hint = 1.0 if self.v > 0.0 else -1.0
+
+        s_old, v_old, w_old = self.s, self.v, self.w_gesek
+        s_new, v_new, w_new = self._rk4_piece(s_old, v_old, w_old, dt, sign_hint)
+
+        # Jika kecepatan melewati nol dalam satu substep, bagi tepat di titik balik
+        if v_old * v_new < 0.0 and abs(v_old) > V_EPS:
+            alpha = abs(v_old) / (abs(v_old) + abs(v_new))
+            dt1 = dt * alpha
+            dt2 = dt - dt1
+            s_mid, v_mid, w_mid = self._rk4_piece(s_old, v_old, w_old, dt1, sign_hint)
+            self.t += dt1
+            self.s = float(np.clip(s_mid, 0.0, self.track.s_total))
+            self.v = 0.0
+            self.w_gesek = min(w_old, w_mid)
+
+            # Cek apakah lanjut berbalik arah atau tertahan gesekan statis
+            if self.s <= 0.0:
+                self.stopped = True
+                self.status = "Kembali ke START"
+                return
+            if self.s >= self.track.s_total:
+                self.finished = True
+                self.status = "FINISH!"
+                return
+            self._substep(dt2)
+            return
+
+        # Cek batas lintasan (START / FINISH) dengan interpolasi tepat ke batas
+        if s_new >= self.track.s_total:
+            denom = max(s_new - s_old, 1e-12)
+            alpha = float(np.clip((self.track.s_total - s_old) / denom, 0.0, 1.0))
+            dt_hit = dt * alpha
+            _, v_hit, w_hit = self._rk4_piece(s_old, v_old, w_old, dt_hit, sign_hint)
+            self.t += dt_hit
+            self.s = self.track.s_total
+            self.v = v_hit
+            self.w_gesek = min(w_old, w_hit)
+            self.finished = True
+            self.status = "FINISH!"
+            return
+
+        if s_new <= 0.0 and sign_hint < 0.0:
+            denom = max(s_old - s_new, 1e-12)
+            alpha = float(np.clip(s_old / denom, 0.0, 1.0))
+            dt_hit = dt * alpha
+            _, _, w_hit = self._rk4_piece(s_old, v_old, w_old, dt_hit, sign_hint)
+            self.t += dt_hit
+            self.s = 0.0
+            self.v = 0.0
+            self.w_gesek = min(w_old, w_hit)
+            self.stopped = True
+            self.status = "Kembali ke START"
+            return
+
+        self.t += dt
+        self.s = float(np.clip(s_new, 0.0, self.track.s_total))
+        self.v = float(v_new)
+        self.w_gesek = float(min(w_old, w_new))
+
+        if self.v < -V_EPS:
+            self.reversed_once = True
+            self.status = "Berbalik Arah"
+        elif self.v > V_EPS:
+            _, _, theta, _ = self.track.state_at_s(self.s)
+            if math.sin(theta) > 0.12:
+                self.status = "Menanjak"
+            elif math.sin(theta) < -0.12:
+                self.status = "Menurun!"
+            else:
+                self.status = "Berjalan"
+
+    def step(self, dt_total: float) -> None:
+        if self.finished or self.stopped:
+            return
+        n_sub = max(1, int(math.ceil(dt_total / MAKS_DT_SUBSTEP)))
+        dt_sub = dt_total / n_sub
+        for _ in range(n_sub):
+            if self.finished or self.stopped:
+                break
+            self._substep(dt_sub)
+        self._record_point()
+
+    def energies_kj(self) -> Dict[str, float]:
+        x, h, theta, kappa = self.track.state_at_s(self.s)
+        ep = self.m * self.g * h
+        ek = 0.5 * self.m * (self.v ** 2)
+        em = ep + ek
+        w_lost = abs(self.w_gesek)
+        err_j = abs(em - (self.em0 + self.w_gesek))
+        return {
+            "t": self.t,
+            "s": self.s,
+            "x": x,
+            "h": h,
+            "v": self.v,
+            "theta": theta,
+            "kappa": kappa,
+            "ep_kj": ep / 1000.0,
+            "ek_kj": ek / 1000.0,
+            "em_kj": em / 1000.0,
+            "em0_kj": self.em0 / 1000.0,
+            "w_lost_kj": w_lost / 1000.0,
+            "err_kj": err_j / 1000.0,
+        }
+
+    def _record_point(self) -> None:
+        d = self.energies_kj()
+        self.last_state = d
+        self.hist_t.append(d["t"])
+        self.hist_ep.append(d["ep_kj"])
+        self.hist_ek.append(d["ek_kj"])
+        self.hist_em.append(d["em_kj"])
+        self.hist_w.append(d["w_lost_kj"])
+
+
+# =============================================================================
+# KOMPONEN VISUAL LUCU & CERIA
+# =============================================================================
+class CloudItem:
+    def __init__(self, ax, x_frac: float, y_frac: float, scale: float, speed: float) -> None:
+        self.x_frac = x_frac
+        self.y_frac = y_frac
+        self.scale = scale
+        self.speed = speed
+        self.patches: List[mpatches.Ellipse] = []
+        # Pola puff awan lembut
+        offsets = [
+            (-0.022, 0.000, 0.042, 0.046),
+            (0.000, 0.018, 0.050, 0.060),
+            (0.025, 0.002, 0.044, 0.048),
+            (0.002, -0.010, 0.072, 0.036),
+        ]
+        for dx, dy, w, h in offsets:
+            e = mpatches.Ellipse(
+                (x_frac + dx * scale, y_frac + dy * scale),
+                width=w * scale,
+                height=h * scale,
+                facecolor="#FFFFFF",
+                edgecolor="none",
+                alpha=0.88,
+                transform=ax.transAxes,
+                zorder=1,
+                animated=True,
+            )
+            ax.add_patch(e)
+            self.patches.append(e)
+        self._offsets = offsets
+
+    def anim_artists(self) -> List[object]:
+        return list(self.patches)
+
+    def update(self, dt: float) -> None:
+        self.x_frac += self.speed * dt
+        if self.x_frac > 1.12:
+            self.x_frac = -0.12
+        for patch, (dx, dy, _, _) in zip(self.patches, self._offsets):
+            patch.center = (self.x_frac + dx * self.scale, self.y_frac + dy * self.scale)
+
+
+class BalloonItem:
+    def __init__(
+        self,
+        ax,
+        x_frac: float,
+        y_frac: float,
+        scale: float,
+        speed_x: float,
+        phase: float,
+        colors: Tuple[str, str],
+    ) -> None:
+        self.ax = ax
+        self.x0 = x_frac
+        self.y0 = y_frac
+        self.x = x_frac
+        self.y = y_frac
+        self.scale = scale
+        self.speed_x = speed_x
+        self.phase = phase
+
+        # Gunakan rasio aspek axes agar balon terlihat bulat simetris
+        self.body = mpatches.Ellipse(
+            (x_frac, y_frac),
+            width=0.026 * scale,
+            height=0.095 * scale,
+            facecolor=colors[0],
+            edgecolor="#FFFFFF",
+            linewidth=0.9,
+            transform=ax.transAxes,
+            zorder=2,
+            animated=True,
+        )
+        self.stripe = mpatches.Ellipse(
+            (x_frac, y_frac),
+            width=0.011 * scale,
+            height=0.092 * scale,
+            facecolor=colors[1],
+            edgecolor="none",
+            alpha=0.9,
+            transform=ax.transAxes,
+            zorder=2.1,
+            animated=True,
+        )
+        self.rope_l, = ax.plot([], [], color="#7B5E57", linewidth=0.9, transform=ax.transAxes, zorder=1.9, animated=True)
+        self.rope_r, = ax.plot([], [], color="#7B5E57", linewidth=0.9, transform=ax.transAxes, zorder=1.9, animated=True)
+        self.basket = mpatches.Rectangle(
+            (x_frac - 0.005 * scale, y_frac - 0.070 * scale),
+            width=0.010 * scale,
+            height=0.018 * scale,
+            facecolor="#D4A373",
+            edgecolor="#8D6E63",
+            linewidth=0.8,
+            transform=ax.transAxes,
+            zorder=2.2,
+            animated=True,
+        )
+        ax.add_patch(self.body)
+        ax.add_patch(self.stripe)
+        ax.add_patch(self.basket)
+        self.update(0.0, 0.0)
+
+    def anim_artists(self) -> List[object]:
+        return [self.rope_l, self.rope_r, self.body, self.stripe, self.basket]
+
+    def update(self, t_anim: float, dt: float) -> None:
+        self.x += self.speed_x * dt
+        if self.x > 1.09:
+            self.x = -0.09
+        bob = 0.018 * math.sin(0.9 * t_anim + self.phase)
+        cy = self.y0 + bob
+        self.y = cy
+        s = self.scale
+
+        self.body.center = (self.x, cy)
+        self.stripe.center = (self.x, cy)
+        self.basket.set_xy((self.x - 0.005 * s, cy - 0.072 * s))
+        self.rope_l.set_data([self.x - 0.004 * s, self.x - 0.003 * s], [cy - 0.044 * s, cy - 0.056 * s])
+        self.rope_r.set_data([self.x + 0.004 * s, self.x + 0.003 * s], [cy - 0.044 * s, cy - 0.056 * s])
+
+
+class CuteTrain:
+    """Kereta roller coaster 3 gerbong lucu warna-warni yang mengikuti sudut lintasan."""
+
+    def __init__(self, ax) -> None:
+        self.ax = ax
+        self.car_colors = ["#FF6B9D", "#FFD166", "#4CC9F0"]      # Depan (merah muda), tengah (kuning), belakang (biru)
+        self.trim_colors = ["#FF3D7F", "#F4A261", "#0096C7"]
+        self.head_colors = ["#FFE0BD", "#FCD5CE", "#F1C27D"]
+        self.hat_colors = ["#8338EC", "#06D6A0", "#EF476F"]
+
+        self.car_artists: List[Dict[str, object]] = []
+        self._build_cars()
+
+    def _build_cars(self) -> None:
+        for i in range(3):
+            z = 12 - i * 0.1
+            is_front = i == 0
+
+            # Konektor antar gerbong
+            connector, = self.ax.plot([], [], color="#4A4E69", linewidth=3.0, solid_capstyle="round", zorder=z - 0.4)
+
+            # Roda menempel langsung di rel
+            wheel_l = mpatches.Circle((0, 0), radius=0.62, facecolor="#2B2D42", edgecolor="#EDF2F4", linewidth=1.2, zorder=z + 0.35)
+            wheel_r = mpatches.Circle((0, 0), radius=0.62, facecolor="#2B2D42", edgecolor="#EDF2F4", linewidth=1.2, zorder=z + 0.35)
+            hub_l = mpatches.Circle((0, 0), radius=0.22, facecolor="#FFD166", edgecolor="none", zorder=z + 0.4)
+            hub_r = mpatches.Circle((0, 0), radius=0.22, facecolor="#FFD166", edgecolor="none", zorder=z + 0.4)
+
+            # Badan gerbong bulat lucu
+            body = mpatches.FancyBboxPatch(
+                (-1.95, 0.52), 3.9, 1.75,
+                boxstyle="round,pad=0.14,rounding_size=0.55",
+                facecolor=self.car_colors[i],
+                edgecolor=self.trim_colors[i],
+                linewidth=1.8,
+                mutation_aspect=1.0,
+                zorder=z,
+            )
+            stripe = mpatches.Rectangle((-1.85, 0.98), 3.7, 0.36, facecolor="#FFFFFF", alpha=0.55, edgecolor="none", zorder=z + 0.05)
+
+            # Penumpang imut (bentuk ringan agar CPU rendering sangat cepat)
+            passenger_body = mpatches.Rectangle(
+                (-0.68, 1.92), 1.36, 0.78,
+                facecolor=self.hat_colors[i], edgecolor="#FFFFFF", linewidth=0.9, zorder=z - 0.05
+            )
+            head = mpatches.Circle((0.0, 3.00), radius=0.68, facecolor=self.head_colors[i], edgecolor="#5C4033", linewidth=0.9, zorder=z + 0.08)
+            hair = mpatches.Wedge((0.0, 3.12), 0.70, 0, 180, facecolor=self.hat_colors[(i + 1) % 3], edgecolor="none", zorder=z + 0.12)
+            p_eye_l = mpatches.Circle((-0.20, 2.98), radius=0.09, facecolor="#2B2D42", zorder=z + 0.18)
+            p_eye_r = mpatches.Circle((0.20, 2.98), radius=0.09, facecolor="#2B2D42", zorder=z + 0.18)
+            p_smile = mpatches.Arc((0.0, 2.86), 0.42, 0.28, theta1=200, theta2=340, color="#6D3B47", linewidth=1.2, zorder=z + 0.18)
+
+            # List patch yang harus ditransformasi bersama bodi
+            patches_local = [body, stripe, wheel_l, wheel_r, hub_l, hub_r, passenger_body, head, hair, p_eye_l, p_eye_r, p_smile]
+            for p in patches_local:
+                p.set_animated(True)
+                self.ax.add_patch(p)
+            connector.set_animated(True)
+
+            extra_patches: List[mpatches.Patch] = []
+            if is_front:
+                # Mata lucu, kilau mata, pipi merona, dan senyum pada gerbong depan
+                eye_w1 = mpatches.Circle((1.22, 1.62), radius=0.26, facecolor="#FFFFFF", edgecolor="#2B2D42", linewidth=0.8, zorder=z + 0.22)
+                eye_p1 = mpatches.Circle((1.30, 1.62), radius=0.13, facecolor="#2B2D42", zorder=z + 0.25)
+                eye_s1 = mpatches.Circle((1.35, 1.68), radius=0.052, facecolor="#FFFFFF", zorder=z + 0.28)
+                eye_w2 = mpatches.Circle((0.46, 1.62), radius=0.26, facecolor="#FFFFFF", edgecolor="#2B2D42", linewidth=0.8, zorder=z + 0.22)
+                eye_p2 = mpatches.Circle((0.54, 1.62), radius=0.13, facecolor="#2B2D42", zorder=z + 0.25)
+                eye_s2 = mpatches.Circle((0.59, 1.68), radius=0.052, facecolor="#FFFFFF", zorder=z + 0.28)
+                cheek_1 = mpatches.Ellipse((1.48, 1.22), 0.40, 0.22, facecolor="#FF4D6D", alpha=0.68, edgecolor="none", zorder=z + 0.22)
+                cheek_2 = mpatches.Ellipse((0.20, 1.22), 0.40, 0.22, facecolor="#FF4D6D", alpha=0.68, edgecolor="none", zorder=z + 0.22)
+                front_smile = mpatches.Arc((0.84, 1.26), 0.46, 0.30, theta1=200, theta2=340, color="#6D1A36", linewidth=1.5, zorder=z + 0.25)
+                # Tiang bendera kecil di belakang gerbong depan
+                flag_pole = mpatches.Rectangle((-1.80, 2.15), 0.14, 1.95, facecolor="#6C757D", edgecolor="#343A40", linewidth=0.7, zorder=z + 0.1)
+                flag_cloth = mpatches.Polygon(
+                    [(-1.74, 4.05), (-1.74, 3.15), (-3.15, 3.60)],
+                    closed=True, facecolor="#FFBE0B", edgecolor="#FB5607", linewidth=1.1, zorder=z + 0.15
+                )
+                extra_patches = [eye_w1, eye_p1, eye_s1, eye_w2, eye_p2, eye_s2, cheek_1, cheek_2, front_smile, flag_pole, flag_cloth]
+                for p in extra_patches:
+                    p.set_animated(True)
+                    self.ax.add_patch(p)
+            else:
+                # Bintang hiasan kecil di sisi gerbong tengah & belakang
+                deco = mpatches.Circle((0.0, 1.48), radius=0.25, facecolor="#FFFFFF", edgecolor=self.trim_colors[i], linewidth=0.9, zorder=z + 0.15)
+                deco.set_animated(True)
+                self.ax.add_patch(deco)
+                extra_patches = [deco]
+
+            self.car_artists.append(
+                {
+                    "patches": patches_local + extra_patches,
+                    "connector": connector,
+                    "is_front": is_front,
+                    "flag_cloth": extra_patches[-1] if is_front else None,
+                }
+            )
+
+    def anim_artists(self) -> List[object]:
+        # Urutkan sesuai zorder dari belakang ke depan agar layering tepat saat blitting
+        out: List[object] = []
+        for car in reversed(self.car_artists):
+            out.append(car["connector"])
+            ordered = sorted(car["patches"], key=lambda p: p.get_zorder())  # type: ignore[attr-defined]
+            out.extend(ordered)
+        return out
+
+    def update(self, track: TrackGeometry, s_head: float, t_anim: float, car_scale: float = 1.0) -> None:
+        spacing = 4.95 * car_scale
+        centers: List[Tuple[float, float, float]] = []
+
+        for idx, car in enumerate(self.car_artists):
+            # Posisi setiap gerbong mengikuti panjang busur di belakang gerbong depan
+            s_car = float(np.clip(s_head - idx * spacing, 0.0, track.s_total))
+            x, y, theta, _ = track.state_at_s(s_car)
+            centers.append((x, y, theta))
+
+            # Pastikan roda tepat menempel di atas permukaan rel pelangi
+            nx = -math.sin(theta)
+            ny = math.cos(theta)
+            offset_rail = 0.72 * car_scale
+            tx_pos = x + nx * offset_rail
+            ty_pos = y + ny * offset_rail
+
+            tr = (
+                mtransforms.Affine2D()
+                .scale(car_scale)
+                .rotate(theta)
+                .translate(tx_pos, ty_pos)
+                + self.ax.transData
+            )
+
+            for patch in car["patches"]:  # type: ignore[index]
+                patch.set_transform(tr)
+
+            # Goyangan halus bendera kecil saat melaju
+            if car["is_front"] and car["flag_cloth"] is not None:
+                wave = 0.22 * math.sin(10.0 * t_anim)
+                flag_poly = car["flag_cloth"]
+                flag_poly.set_xy([
+                    (-1.74, 4.05),
+                    (-1.74, 3.15),
+                    (-3.18, 3.60 + wave),
+                ])
+
+            # Konektor antar gerbong
+            conn = car["connector"]
+            if idx > 0:
+                px, py, pth = centers[idx - 1]
+                hx1 = px + (-math.sin(pth)) * (1.60 * car_scale)
+                hy1 = py + (math.cos(pth)) * (1.60 * car_scale)
+                hx2 = x + (-math.sin(theta)) * (1.60 * car_scale)
+                hy2 = y + (math.cos(theta)) * (1.60 * car_scale)
+                conn.set_data([hx1, hx2], [hy1, hy2])
+                conn.set_visible(True)
+            else:
+                conn.set_visible(False)
+
+
+# =============================================================================
+# APLIKASI SIMULASI MATPLOTLIB UTAMA
+# =============================================================================
+class RollerCoasterApp:
+    """Mengelola antarmuka Matplotlib, elemen dekorasi ceria, fisika, dan loop animasi."""
+
+    def __init__(self, initial_preset: str = BENTUK_LINTASAN_AWAL, show_widgets: bool = True) -> None:
+        if initial_preset not in PRESET_LINTASAN:
+            initial_preset = NAMA_PRESET[0]
+
+        self.preset_idx = NAMA_PRESET.index(initial_preset)
+        self.panjang_L = float(PANJANG_LINTASAN)
+        self.v0 = float(KECEPATAN_AWAL)
+        self.mu = float(KOEF_GESEK)
+        self.paused = False
+        self.loop_wait = 0.0
+        self.t_anim = 0.0
+        self.car_scale = 1.0
+        self.frame_count = 0
+        self.energy_t_max = 14.0
+        self.energy_e_max = 180.0
+        self.bar_y_max = 180.0
+
+        # Cache background & sprite teks per-axes untuk blitting ultra-cepat
+        self._bg_track = None
+        self._bg_energy = None
+        self._bg_bar = None
+        self._hud_region = None
+        self._bar_lbl_regions: List[object] = []
+        self._text_dirty = True
+        self._is_capturing_bg = False
+        self._pause_rendered = False
+        self._timer = None
+
+        self.track = TrackGeometry(NAMA_PRESET[self.preset_idx], self.panjang_L)
+        self.physics = CoasterPhysics(self.track, massa=MASSA_KERETA, v0=self.v0, mu=self.mu, g=GRAVITASI)
+
+        self.sky_artists: List[object] = []
+        self.track_artists: List[object] = []
+        self.bg_artists: List[object] = []
+        self.clouds: List[CloudItem] = []
+        self.balloons: List[BalloonItem] = []
+
+        self._setup_figure(show_widgets=show_widgets)
+        self._build_sky_and_scenery()
+        self._draw_track()
+        self.train = CuteTrain(self.ax_track)
+        self._setup_hud()
+        self._setup_graphs()
+        if show_widgets:
+            self._setup_widgets()
+
+        self.track_anim_artists: List[object] = []
+        for cloud in self.clouds:
+            self.track_anim_artists.extend(cloud.anim_artists())
+        for balloon in self.balloons:
+            self.track_anim_artists.extend(balloon.anim_artists())
+        self.track_anim_artists.extend(self.train.anim_artists())
+        self.track_anim_artists.append(self.hud_text)
+
+        self.energy_anim_artists: List[object] = [self.line_ep, self.line_ek, self.line_em]
+        self.bar_anim_artists: List[object] = list(self.bars) + list(self.bar_labels)
+        self.all_anim_artists: List[object] = (
+            self.track_anim_artists + self.energy_anim_artists + self.bar_anim_artists
+        )
+
+        self._configure_static_graph_limits()
+        self._sync_visuals(force_text=True)
+
+        # Perbarui cache background saat jendela diubah ukurannya atau digambar ulang
+        self.fig.canvas.mpl_connect("resize_event", self._on_resize)
+        self.fig.canvas.mpl_connect("draw_event", self._on_draw)
+
+    def _setup_figure(self, show_widgets: bool) -> None:
+        plt.rcParams["font.family"] = "DejaVu Sans"
+        self.fig = plt.figure(figsize=(14.4, 8.6), facecolor="#EFF8FF")
+        try:
+            self.fig.canvas.manager.set_window_title("Simulasi Usaha dan Energi pada Gerak Roller Coaster")
+        except Exception:
+            pass
+
+        # Judul utama & subjudul di atas dengan ruang lega
+        self.fig.text(
+            0.5, 0.962,
+            "Simulasi Usaha dan Energi pada Gerak Roller Coaster",
+            ha="center", va="center", fontsize=17.5, fontweight="bold", color="#12304D",
+        )
+        self.subtitle_text = self.fig.text(
+            0.5, 0.927,
+            self._subtitle_str(),
+            ha="center", va="center", fontsize=10.5, color="#3A6073", fontweight="normal",
+        )
+
+        # Area animasi utama (atas)
+        self.ax_track = self.fig.add_axes([0.045, 0.390, 0.915, 0.510])
+        self.ax_track.set_facecolor("#87CEEB")
+        for spine in self.ax_track.spines.values():
+            spine.set_color("#5DA9D6")
+            spine.set_linewidth(1.6)
+
+        # Area grafik energi vs waktu (kiri bawah)
+        energy_bottom = 0.145 if show_widgets else 0.085
+        self.ax_energy = self.fig.add_axes([0.065, energy_bottom, 0.555, 0.165], facecolor="#FFFFFF")
+        # Area diagram batang energi real-time (kanan bawah)
+        self.ax_bar = self.fig.add_axes([0.675, energy_bottom, 0.285, 0.165], facecolor="#FFFFFF")
+
+    def _subtitle_str(self) -> str:
+        return (
+            f"Lintasan: {self.track.nama}   |   "
+            f"Massa m = {self.physics.m:.0f} kg   |   "
+            f"v₀ = {self.v0:.1f} m/s   |   "
+            f"L = {self.panjang_L:.0f} m   |   "
+            f"μ = {self.mu:.3f}   |   "
+            f"g = {self.physics.g:.2f} m/s²"
+        )
+
+    def _compute_axis_limits(self) -> Tuple[float, float, float, float]:
+        """Menghitung batas x, y proporsional agar rasio lingkaran roda & matahari tetap bulat."""
+        # Rasio fisik axes ~ 3.05 : 1 (lebar ~13.2 in, tinggi ~4.39 in)
+        aspect_target = (0.915 * 14.4) / (0.510 * 8.6)
+        y_low = -5.5
+        # Beri ruang langit lega di atas puncak lintasan agar HUD & bendera START tidak pernah bertumpuk
+        min_y_high = max(44.0, self.track.y_max + 17.5)
+        y_span_base = min_y_high - y_low
+
+        x_pad = max(12.0, 0.09 * self.panjang_L)
+        x_span_needed = self.panjang_L + 2.0 * x_pad
+        x_span_from_y = y_span_base * aspect_target
+
+        if x_span_needed >= x_span_from_y:
+            x_span = x_span_needed
+            y_span = x_span / aspect_target
+            x_min = -x_pad
+            x_max = self.panjang_L + x_pad
+            y_max = y_low + y_span
+        else:
+            x_span = x_span_from_y
+            extra = 0.5 * (x_span - x_span_needed)
+            x_min = -x_pad - extra
+            x_max = self.panjang_L + x_pad + extra
+            y_max = min_y_high
+
+        return x_min, x_max, y_low, y_max
+
+    def _draw_sky_bands(self, y_low: float, y_max: float) -> None:
+        """Gradasi langit ringan menggunakan pita axhspan statis (tanpa imshow)."""
+        for art in self.sky_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self.sky_artists.clear()
+
+        sky_colors = ["#FFF6DC", "#C8EEFF", "#85D6FA", "#4CB5F5"]
+        cmap_sky = mcolors.LinearSegmentedColormap.from_list("sky", sky_colors, N=JUMLAH_BAND_LANGIT)
+        edges = np.linspace(y_low, y_max, JUMLAH_BAND_LANGIT + 1)
+        for i in range(JUMLAH_BAND_LANGIT):
+            col = cmap_sky(i / max(1, JUMLAH_BAND_LANGIT - 1))
+            band = self.ax_track.axhspan(edges[i], edges[i + 1], facecolor=col, edgecolor="none", zorder=0)
+            self.sky_artists.append(band)
+
+    def _build_sky_and_scenery(self) -> None:
+        ax = self.ax_track
+
+        # Matahari ceria di sudut kanan atas (menggunakan transform axes -> tidak menabrak HUD)
+        sun_cx, sun_cy = 0.905, 0.815
+        # Penyesuaian lebar elips berdasarkan rasio axes agar tampak bulat sempurna
+        self._axes_aspect = (0.915 * 14.4) / (0.510 * 8.6)
+        sun_r_y = 0.088
+        sun_r_x = sun_r_y / self._axes_aspect
+
+        # Sinar matahari lembut
+        self.sun_rays: List[mpatches.Wedge] = []
+        for k in range(12):
+            ang = k * (360.0 / 12.0)
+            ray_len_x = 1.65 * sun_r_x
+            ray_len_y = 1.65 * sun_r_y
+            x1 = sun_cx + 1.08 * sun_r_x * math.cos(math.radians(ang))
+            y1 = sun_cy + 1.08 * sun_r_y * math.sin(math.radians(ang))
+            x2 = sun_cx + ray_len_x * math.cos(math.radians(ang))
+            y2 = sun_cy + ray_len_y * math.sin(math.radians(ang))
+            ax.plot([x1, x2], [y1, y2], color="#FFD166", linewidth=3.0, solid_capstyle="round", alpha=0.88, transform=ax.transAxes, zorder=1.2)
+
+        sun_glow = mpatches.Ellipse((sun_cx, sun_cy), width=2.45 * sun_r_x, height=2.45 * sun_r_y, facecolor="#FFF3B0", alpha=0.45, transform=ax.transAxes, zorder=1.1)
+        sun_core = mpatches.Ellipse((sun_cx, sun_cy), width=2.0 * sun_r_x, height=2.0 * sun_r_y, facecolor="#FFD43B", edgecolor="#FFA94D", linewidth=1.6, transform=ax.transAxes, zorder=1.4)
+        ax.add_patch(sun_glow)
+        ax.add_patch(sun_core)
+
+        # Wajah matahari imut
+        eye_r_y = 0.011
+        eye_r_x = eye_r_y / self._axes_aspect
+        ax.add_patch(mpatches.Ellipse((sun_cx - 0.30 * sun_r_x, sun_cy + 0.14 * sun_r_y), 2 * eye_r_x, 2 * eye_r_y, facecolor="#5C3D2E", transform=ax.transAxes, zorder=1.6))
+        ax.add_patch(mpatches.Ellipse((sun_cx + 0.30 * sun_r_x, sun_cy + 0.14 * sun_r_y), 2 * eye_r_x, 2 * eye_r_y, facecolor="#5C3D2E", transform=ax.transAxes, zorder=1.6))
+        ax.add_patch(mpatches.Ellipse((sun_cx - 0.50 * sun_r_x, sun_cy - 0.10 * sun_r_y), 0.34 * sun_r_x, 0.22 * sun_r_y, facecolor="#FF8FA3", alpha=0.75, transform=ax.transAxes, zorder=1.6))
+        ax.add_patch(mpatches.Ellipse((sun_cx + 0.50 * sun_r_x, sun_cy - 0.10 * sun_r_y), 0.34 * sun_r_x, 0.22 * sun_r_y, facecolor="#FF8FA3", alpha=0.75, transform=ax.transAxes, zorder=1.6))
+        ax.add_patch(mpatches.Arc((sun_cx, sun_cy - 0.10 * sun_r_y), 0.65 * sun_r_x, 0.48 * sun_r_y, theta1=200, theta2=340, color="#7A4419", linewidth=1.6, transform=ax.transAxes, zorder=1.6))
+
+        # Awan putih lembut bergerak pelan
+        self.clouds = [
+            CloudItem(ax, 0.16, 0.72, 1.05, 0.011),
+            CloudItem(ax, 0.44, 0.81, 0.88, 0.008),
+            CloudItem(ax, 0.67, 0.74, 1.12, 0.013),
+            CloudItem(ax, 0.82, 0.63, 0.78, 0.009),
+            CloudItem(ax, 0.25, 0.57, 0.72, 0.007),
+        ]
+
+        # Balon udara warna-warni mengapung pelan
+        self.balloons = [
+            BalloonItem(ax, 0.57, 0.76, 0.96, 0.0050, 0.0, ("#FF6B9D", "#FFE66D")),
+            BalloonItem(ax, 0.75, 0.69, 0.82, 0.0038, 1.8, ("#9B5DE5", "#00F5D4")),
+            BalloonItem(ax, 0.33, 0.70, 0.70, 0.0044, 3.3, ("#FF9F1C", "#FFFFFF")),
+        ]
+
+    def _draw_hills_and_trees(self, x_min: float, x_max: float, y_low: float) -> None:
+        """Menggambar bukit hijau berlapis dan pohon-pohon imut pada koordinat data."""
+        for art in self.bg_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self.bg_artists.clear()
+
+        ax = self.ax_track
+        xs = np.linspace(x_min - 5.0, x_max + 5.0, 420)
+        span = max(x_max - x_min, 1.0)
+        t = (xs - x_min) / span
+
+        # Bukit lapisan belakang (biru-hijau pastel)
+        h_back = 4.2 + 5.6 * np.sin(np.pi * (1.7 * t + 0.12)) ** 2 + 2.8 * np.sin(np.pi * (2.6 * t + 0.55)) ** 2
+        p1 = ax.fill_between(xs, y_low - 1.0, h_back, color="#A8E6CF", edgecolor="none", zorder=2.5)
+        self.bg_artists.append(p1)
+
+        # Bukit lapisan tengah (hijau cerah)
+        h_mid = 1.6 + 4.2 * np.sin(np.pi * (2.2 * t + 0.4)) ** 2 + 1.8 * np.cos(2.0 * np.pi * t) ** 2
+        p2 = ax.fill_between(xs, y_low - 1.0, h_mid, color="#7AE582", edgecolor="none", zorder=3.0)
+        self.bg_artists.append(p2)
+
+        # Tanah rumput depan (hijau segar)
+        h_front = 0.0 + 1.15 * np.sin(2.5 * np.pi * t + 0.3) + 0.55 * np.cos(4.0 * np.pi * t)
+        p3 = ax.fill_between(xs, y_low - 1.0, h_front, color="#52B788", edgecolor="#40916C", linewidth=1.2, zorder=3.5)
+        self.bg_artists.append(p3)
+
+        # Pohon-pohon lucu sederhana di sepanjang bukit depan
+        tree_fracs = [0.03, 0.09, 0.18, 0.29, 0.41, 0.53, 0.65, 0.77, 0.87, 0.95]
+        foliage_palette = ["#2D6A4F", "#40916C", "#52B788", "#74C69D"]
+        rng = np.random.default_rng(42)
+        for idx, frac in enumerate(tree_fracs):
+            tx = x_min + frac * span
+            ty = float(0.0 + 1.15 * math.sin(2.5 * math.pi * frac + 0.3) + 0.55 * math.cos(4.0 * math.pi * frac))
+            scale = float(0.85 + 0.35 * rng.random()) * self.car_scale
+            trunk_h = 2.6 * scale
+            trunk_w = 0.58 * scale
+            trunk = mpatches.Rectangle((tx - trunk_w / 2.0, ty - 0.8), trunk_w, trunk_h + 0.8, facecolor="#8D5524", edgecolor="#6B3E16", linewidth=0.7, zorder=3.8)
+            ax.add_patch(trunk)
+            self.bg_artists.append(trunk)
+
+            col = foliage_palette[idx % len(foliage_palette)]
+            if idx % 3 == 0:
+                # Pohon pinus imut bertingkat
+                tri1 = mpatches.Polygon(
+                    [(tx - 1.7 * scale, ty + 1.3 * scale), (tx + 1.7 * scale, ty + 1.3 * scale), (tx, ty + 4.4 * scale)],
+                    closed=True, facecolor=col, edgecolor="#1B4332", linewidth=0.7, zorder=3.9,
+                )
+                tri2 = mpatches.Polygon(
+                    [(tx - 1.25 * scale, ty + 2.8 * scale), (tx + 1.25 * scale, ty + 2.8 * scale), (tx, ty + 5.5 * scale)],
+                    closed=True, facecolor="#52B788", edgecolor="#1B4332", linewidth=0.7, zorder=4.0,
+                )
+                ax.add_patch(tri1)
+                ax.add_patch(tri2)
+                self.bg_artists.extend([tri1, tri2])
+            else:
+                # Pohon lolipop bundar lucu
+                c_main = mpatches.Circle((tx, ty + trunk_h + 1.2 * scale), radius=1.55 * scale, facecolor=col, edgecolor="#1B4332", linewidth=0.7, zorder=3.9)
+                c_side = mpatches.Circle((tx + 0.72 * scale, ty + trunk_h + 0.85 * scale), radius=1.02 * scale, facecolor="#74C69D", edgecolor="none", alpha=0.9, zorder=3.95)
+                c_dot = mpatches.Circle((tx - 0.45 * scale, ty + trunk_h + 1.45 * scale), radius=0.22 * scale, facecolor="#FF6B9D", edgecolor="none", zorder=4.05)
+                ax.add_patch(c_main)
+                ax.add_patch(c_side)
+                ax.add_patch(c_dot)
+                self.bg_artists.extend([c_main, c_side, c_dot])
+
+    def _draw_track(self) -> None:
+        """Menggambar tiang penyangga warna-warni, rel gradasi pelangi, dan penanda START/FINISH."""
+        for art in self.track_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self.track_artists.clear()
+
+        ax = self.ax_track
+        x_min, x_max, y_low, y_max = self._compute_axis_limits()
+        ax.set_xlim(x_min, x_max)
+        ax.set_ylim(y_low, y_max)
+        ax.set_aspect("equal", adjustable="box")
+
+        # Gambar pita gradasi langit ringan (pengganti imshow)
+        self._draw_sky_bands(y_low, y_max)
+
+        # Skala kereta menyesuaikan sedikit ketika lintasan sangat panjang agar proporsional
+        self.car_scale = float(np.clip(self.panjang_L / 120.0, 0.78, 1.38))
+
+        self._draw_hills_and_trees(x_min, x_max, y_low)
+
+        # Sampling lintasan visual ringan (300-400 titik); fisika RK4 tetap memakai resolusi tinggi
+        xs = np.linspace(0.0, self.panjang_L, TITIK_VISUAL_REL)
+        us = xs / self.panjang_L
+        ys = np.maximum(1.5, np.asarray(self.track.func(us), dtype=float))
+
+        # Tiang penyangga warna-warni
+        pillar_colors = ["#FF6B9D", "#FF9F1C", "#FFD166", "#06D6A0", "#4CC9F0", "#9B5DE5"]
+        n_pillars = max(8, int(round(self.panjang_L / 11.5)))
+        pillar_u = np.linspace(0.02, 0.98, n_pillars)
+        for i, pu in enumerate(pillar_u):
+            px = float(pu * self.panjang_L)
+            py = float(np.maximum(1.5, self.track.func(np.array([pu]))[0]))
+            col = pillar_colors[i % len(pillar_colors)]
+            ln, = ax.plot([px, px], [y_low, py - 0.15], color=col, linewidth=4.8, alpha=0.82, solid_capstyle="butt", zorder=4.5)
+            hi, = ax.plot([px - 0.15, px - 0.15], [y_low, py - 0.15], color="#FFFFFF", linewidth=1.2, alpha=0.55, zorder=4.6)
+            base = mpatches.Rectangle((px - 1.05, y_low), 2.1, 1.2, facecolor="#8D99AE", edgecolor="#4A4E69", linewidth=0.7, zorder=4.7)
+            ax.add_patch(base)
+            self.track_artists.extend([ln, hi, base])
+
+            # Palang diagonal lembut antar tiang bersebelahan
+            if i < n_pillars - 1:
+                pu_next = float(pillar_u[i + 1])
+                px_next = pu_next * self.panjang_L
+                py_next = float(np.maximum(1.5, self.track.func(np.array([pu_next]))[0]))
+                y_mid = min(py, py_next) * 0.48
+                if y_mid > 2.2:
+                    br1, = ax.plot([px, px_next], [y_mid, 0.0], color="#FFFFFF", linewidth=1.1, alpha=0.42, zorder=4.3)
+                    br2, = ax.plot([px, px_next], [0.0, y_mid], color="#FFFFFF", linewidth=1.1, alpha=0.42, zorder=4.3)
+                    self.track_artists.extend([br1, br2])
+
+        # Bayangan/struktur bawah rel (membuat rel tampak tebal dan realistis)
+        under_rail, = ax.plot(xs, ys - 0.55, color="#3A506B", linewidth=7.2, alpha=0.55, solid_capstyle="round", zorder=6.0)
+        self.track_artists.append(under_rail)
+
+        # Bantalan rel kecil (rail ties) digabung dalam 1 LineCollection agar jauh lebih ringan
+        dy_dx = np.gradient(ys, xs)
+        angles = np.arctan(dy_dx)
+        step_tie = max(3, len(xs) // 58)
+        idx_ties = np.arange(0, len(xs), step_tie)
+        nx_arr = -np.sin(angles[idx_ties])
+        ny_arr = np.cos(angles[idx_ties])
+        p0 = np.column_stack([xs[idx_ties], ys[idx_ties]])
+        p1 = np.column_stack([xs[idx_ties] - nx_arr * 0.72, ys[idx_ties] - ny_arr * 0.72])
+        tie_segs = np.stack([p0, p1], axis=1)
+        ties_lc = LineCollection(tie_segs, colors="#FFFFFF", linewidths=1.8, alpha=0.85, zorder=6.3)
+        ax.add_collection(ties_lc)
+        self.track_artists.append(ties_lc)
+
+        # Lintasan utama gradasi pelangi dengan LineCollection
+        pts = np.column_stack([xs, ys]).reshape(-1, 1, 2)
+        segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+        rainbow_cmap = mcolors.LinearSegmentedColormap.from_list(
+            "pelangi",
+            ["#FF4D6D", "#FF9F1C", "#FFE66D", "#06D6A0", "#4CC9F0", "#9B5DE5", "#FF6B9D"],
+        )
+        lc = LineCollection(segs, cmap=rainbow_cmap, norm=plt.Normalize(0.0, self.panjang_L), linewidth=6.0, capstyle="round", joinstyle="round", zorder=7.0)
+        lc.set_array(xs[:-1])
+        ax.add_collection(lc)
+        self.track_artists.append(lc)
+
+        # Kilau tipis di atas rel pelangi
+        gloss, = ax.plot(xs, ys + 0.14, color="#FFFFFF", linewidth=1.4, alpha=0.72, zorder=7.2)
+        self.track_artists.append(gloss)
+
+        # Penanda START (dengan bendera hijau ceria di kiri atas titik awal)
+        sx, sy = 0.0, float(self.track.h_start)
+        s_pole, = ax.plot([sx, sx], [sy, sy + 3.8 * self.car_scale], color="#2B2D42", linewidth=2.3, zorder=8.0)
+        s_flag = mpatches.Polygon(
+            [(sx, sy + 3.8 * self.car_scale), (sx, sy + 2.1 * self.car_scale), (sx - 3.3 * self.car_scale, sy + 2.95 * self.car_scale)],
+            closed=True, facecolor="#06D6A0", edgecolor="#048A67", linewidth=1.3, zorder=8.2,
+        )
+        ax.add_patch(s_flag)
+        s_badge = ax.text(
+            sx - 1.4 * self.car_scale, sy - 3.0 * self.car_scale, "START",
+            ha="center", va="center", fontsize=8.8, fontweight="bold", color="#FFFFFF",
+            bbox=dict(boxstyle="round,pad=0.32", facecolor="#06D6A0", edgecolor="#048A67", linewidth=1.3),
+            zorder=15,
+        )
+        self.track_artists.extend([s_pole, s_flag, s_badge])
+
+        # Penanda FINISH (di ujung kanan lintasan dengan bendera kotak-kotak lucu)
+        fx, fy = self.panjang_L, float(self.track.h_finish)
+        f_pole, = ax.plot([fx, fx], [fy, fy + 4.4 * self.car_scale], color="#2B2D42", linewidth=2.2, zorder=8.0)
+        # Bendera kotak-kotak sederhana 3x2
+        cw = 0.95 * self.car_scale
+        ch = 0.72 * self.car_scale
+        for r in range(2):
+            for c in range(3):
+                col = "#2B2D42" if (r + c) % 2 == 0 else "#FFFFFF"
+                sq = mpatches.Rectangle((fx + c * cw, fy + 4.4 * self.car_scale - (r + 1) * ch), cw, ch, facecolor=col, edgecolor="#2B2D42", linewidth=0.5, zorder=8.2)
+                ax.add_patch(sq)
+                self.track_artists.append(sq)
+        f_badge = ax.text(
+            fx + 1.4 * self.car_scale, fy - 3.0 * self.car_scale, "FINISH",
+            ha="center", va="center", fontsize=8.8, fontweight="bold", color="#FFFFFF",
+            bbox=dict(boxstyle="round,pad=0.32", facecolor="#FF4D6D", edgecolor="#C9184A", linewidth=1.3),
+            zorder=15,
+        )
+        self.track_artists.extend([f_pole, f_badge])
+
+        ax.set_xlabel("Posisi Horizontal x (m)", fontsize=9.8, fontweight="bold", color="#1D3557", labelpad=5)
+        ax.set_ylabel("Ketinggian h (m)", fontsize=9.8, fontweight="bold", color="#1D3557", labelpad=5)
+        ax.tick_params(colors="#2A4D69", labelsize=8.8)
+
+    def _setup_hud(self) -> None:
+        """Panel HUD ringkas dua baris: kartu latar statis + teks ter-cache untuk blit cepat."""
+        # Kartu latar putih membulat statis (disimpan di background cache)
+        self.hud_card = mpatches.FancyBboxPatch(
+            (0.012, 0.855), 0.435, 0.118,
+            boxstyle="round,pad=0.004,rounding_size=0.014",
+            facecolor="#FAFDFF", alpha=0.96,
+            edgecolor="#4CC9F0", linewidth=1.6,
+            transform=self.ax_track.transAxes,
+            zorder=19,
+        )
+        self.ax_track.add_patch(self.hud_card)
+
+        self.hud_text = self.ax_track.text(
+            0.020, 0.953, "",
+            transform=self.ax_track.transAxes,
+            ha="left", va="top",
+            fontsize=8.6, fontfamily="DejaVu Sans Mono", color="#12304D", linespacing=1.48,
+            zorder=20,
+            animated=True,
+        )
+
+    def _setup_graphs(self) -> None:
+        # 1) Grafik live Energi vs Waktu
+        ax_e = self.ax_energy
+        ax_e.set_title("Grafik Energi terhadap Waktu", fontsize=10.5, fontweight="bold", color="#12304D", pad=7)
+        ax_e.set_xlabel("Waktu t (s)", fontsize=9.0, fontweight="bold", color="#1D3557", labelpad=3)
+        ax_e.set_ylabel("Energi (kJ)", fontsize=9.0, fontweight="bold", color="#1D3557", labelpad=3)
+        ax_e.grid(True, linestyle="--", alpha=0.35, color="#8DA9C4")
+        ax_e.tick_params(labelsize=8.4, colors="#2A4D69")
+        for sp in ax_e.spines.values():
+            sp.set_color("#8ECAE6")
+            sp.set_linewidth(1.3)
+
+        # Garis Em₀ statis (disimpan di background cache karena nilainya konstan per run)
+        self.line_em0, = ax_e.plot([], [], linestyle="--", color="#6C757D", linewidth=1.6, label="Em₀", zorder=2)
+        self.line_ep, = ax_e.plot([], [], color="#06D6A0", linewidth=2.2, label="Ep", zorder=3, animated=True)
+        self.line_ek, = ax_e.plot([], [], color="#FF6B9D", linewidth=2.2, label="Ek", zorder=3, animated=True)
+        self.line_em, = ax_e.plot([], [], color="#3A86FF", linewidth=2.4, label="Em", zorder=4, animated=True)
+        ax_e.legend(
+            loc="upper center", ncol=4, fontsize=8.3, frameon=True,
+            facecolor="#FFFFFF", edgecolor="#DCE8F2", framealpha=0.92,
+            borderpad=0.3, handlelength=1.8, columnspacing=1.2,
+        )
+
+        # 2) Diagram batang energi real-time
+        ax_b = self.ax_bar
+        ax_b.set_title("Diagram Batang Energi Live", fontsize=10.5, fontweight="bold", color="#12304D", pad=7)
+        ax_b.set_ylabel("Energi (kJ)", fontsize=9.0, fontweight="bold", color="#1D3557", labelpad=3)
+        ax_b.grid(True, axis="y", linestyle="--", alpha=0.35, color="#8DA9C4")
+        ax_b.tick_params(labelsize=8.6, colors="#2A4D69")
+        for sp in ax_b.spines.values():
+            sp.set_color("#8ECAE6")
+            sp.set_linewidth(1.3)
+
+        labels = ["Ep", "Ek", "Em", "|W_gesek|"]
+        colors = ["#06D6A0", "#FF6B9D", "#3A86FF", "#FF9F1C"]
+        self.bars = ax_b.bar(labels, [0.0, 0.0, 0.0, 0.0], color=colors, edgecolor="#FFFFFF", linewidth=1.2, width=0.62, zorder=3)
+        for rect in self.bars:
+            rect.set_animated(True)
+        self.bar_labels = [
+            ax_b.text(
+                b.get_x() + b.get_width() / 2.0, 0.0, "0.0 kJ",
+                ha="center", va="bottom", fontsize=8.3, fontweight="bold",
+                color="#1D3557", zorder=5, animated=True,
+            )
+            for b in self.bars
+        ]
+
+    def _configure_static_graph_limits(self) -> None:
+        """Menyiapkan batas sumbu grafik sekali saja agar tidak memicu redraw tiap frame."""
+        em0_kj = self.physics.em0 / 1000.0
+        self.energy_t_max = max(12.0, float(round(self.panjang_L / 9.0)))
+        self.energy_e_max = max(10.0, em0_kj * 1.40)
+        self.bar_y_max = max(10.0, em0_kj * 1.32)
+
+        self.ax_energy.set_xlim(0.0, self.energy_t_max)
+        self.ax_energy.set_ylim(0.0, self.energy_e_max)
+        self.line_em0.set_data([0.0, self.energy_t_max], [em0_kj, em0_kj])
+        self.ax_bar.set_ylim(0.0, self.bar_y_max)
+
+    def _setup_widgets(self) -> None:
+        # Panel latar lembut di belakang slider & tombol (zorder negatif agar selalu di belakang widget!)
+        panel = mpatches.FancyBboxPatch(
+            (0.032, 0.011), 0.936, 0.079,
+            boxstyle="round,pad=0.004,rounding_size=0.012",
+            facecolor="#FFFFFF", edgecolor="#AED9F2", linewidth=1.4,
+            transform=self.fig.transFigure, zorder=-10,
+        )
+        self.fig.patches.append(panel)
+
+        # Slider 1: Kec. Awal v0
+        ax_v0 = self.fig.add_axes([0.160, 0.064, 0.405, 0.018], facecolor="#E8F4FA")
+        self.sl_v0 = Slider(ax_v0, "Kec. Awal v₀ (m/s)", 0.0, 22.0, valinit=self.v0, valstep=0.5, color="#FF6B9D")
+        self.sl_v0.label.set_fontsize(8.9)
+        self.sl_v0.label.set_fontweight("bold")
+        self.sl_v0.label.set_color("#1D3557")
+        self.sl_v0.valtext.set_fontsize(8.9)
+        self.sl_v0.on_changed(self._on_slider_v0)
+
+        # Slider 2: Panjang L
+        ax_L = self.fig.add_axes([0.160, 0.040, 0.405, 0.018], facecolor="#E8F4FA")
+        self.sl_L = Slider(ax_L, "Panjang L (m)", 70.0, 200.0, valinit=self.panjang_L, valstep=5.0, color="#4CC9F0")
+        self.sl_L.label.set_fontsize(8.9)
+        self.sl_L.label.set_fontweight("bold")
+        self.sl_L.label.set_color("#1D3557")
+        self.sl_L.valtext.set_fontsize(8.9)
+        self.sl_L.on_changed(self._on_slider_L)
+
+        # Slider 3: Gesekan mu
+        ax_mu = self.fig.add_axes([0.160, 0.016, 0.405, 0.018], facecolor="#E8F4FA")
+        self.sl_mu = Slider(ax_mu, "Gesekan μ", 0.0, 0.25, valinit=self.mu, valstep=0.005, color="#FF9F1C")
+        self.sl_mu.label.set_fontsize(8.9)
+        self.sl_mu.label.set_fontweight("bold")
+        self.sl_mu.label.set_color("#1D3557")
+        self.sl_mu.valtext.set_fontsize(8.9)
+        self.sl_mu.on_changed(self._on_slider_mu)
+
+        # Tombol interaktif
+        ax_btn_track = self.fig.add_axes([0.625, 0.025, 0.155, 0.050])
+        self.btn_track = Button(ax_btn_track, "Ganti Bentuk Lintasan", color="#9B5DE5", hovercolor="#7B2CBF")
+        self.btn_track.label.set_color("#FFFFFF")
+        self.btn_track.label.set_fontsize(9.0)
+        self.btn_track.label.set_fontweight("bold")
+        self.btn_track.on_clicked(self._on_next_track)
+
+        ax_btn_pause = self.fig.add_axes([0.790, 0.025, 0.088, 0.050])
+        self.btn_pause = Button(ax_btn_pause, "Pause", color="#06D6A0", hovercolor="#05B386")
+        self.btn_pause.label.set_color("#FFFFFF")
+        self.btn_pause.label.set_fontsize(9.0)
+        self.btn_pause.label.set_fontweight("bold")
+        self.btn_pause.on_clicked(self._on_toggle_pause)
+
+        ax_btn_reset = self.fig.add_axes([0.888, 0.025, 0.068, 0.050])
+        self.btn_reset = Button(ax_btn_reset, "Ulangi", color="#FF4D6D", hovercolor="#D90429")
+        self.btn_reset.label.set_color("#FFFFFF")
+        self.btn_reset.label.set_fontsize(9.0)
+        self.btn_reset.label.set_fontweight("bold")
+        self.btn_reset.on_clicked(self._on_reset)
+
+    # -------------------------------------------------------------------------
+    # Callback Widget & Background Cache
+    # -------------------------------------------------------------------------
+    def _invalidate_cache(self) -> None:
+        self._bg_track = None
+        self._bg_energy = None
+        self._bg_bar = None
+        self._hud_region = None
+        self._bar_lbl_regions = []
+        self._text_dirty = True
+
+    def _on_resize(self, _event) -> None:
+        self._invalidate_cache()
+
+    def _on_draw(self, event) -> None:
+        if self._is_capturing_bg:
+            return
+        if event is not None and event.canvas is self.fig.canvas:
+            canvas = self.fig.canvas
+            self._bg_track = canvas.copy_from_bbox(self.ax_track.bbox)
+            self._bg_energy = canvas.copy_from_bbox(self.ax_energy.bbox)
+            self._bg_bar = canvas.copy_from_bbox(self.ax_bar.bbox)
+            self._hud_region = None
+            self._bar_lbl_regions = []
+            self._text_dirty = True
+            if self.paused:
+                self._pause_rendered = False
+
+    def _refresh_background(self) -> None:
+        """Gambar ulang latar statis sekali dan simpan buffer bbox per-axes untuk blitting cepat."""
+        self._invalidate_cache()
+        self._is_capturing_bg = True
+        try:
+            canvas = self.fig.canvas
+            canvas.draw()
+            self._bg_track = canvas.copy_from_bbox(self.ax_track.bbox)
+            self._bg_energy = canvas.copy_from_bbox(self.ax_energy.bbox)
+            self._bg_bar = canvas.copy_from_bbox(self.ax_bar.bbox)
+        finally:
+            self._is_capturing_bg = False
+
+    def _request_redraw(self) -> None:
+        """Jadwalkan satu kali redraw background (ringan saat slider digeser)."""
+        self._invalidate_cache()
+        self.fig.canvas.draw_idle()
+
+    def _restart_simulation(self, rebuild_track: bool = False) -> None:
+        if rebuild_track:
+            self.track = TrackGeometry(NAMA_PRESET[self.preset_idx], self.panjang_L)
+            self._draw_track()
+        self.physics.reset(track=self.track, v0=self.v0, mu=self.mu)
+        self.loop_wait = 0.0
+        self.frame_count = 0
+        self._pause_rendered = False
+        self._configure_static_graph_limits()
+        self.subtitle_text.set_text(self._subtitle_str())
+        self._sync_visuals(force_text=True)
+        self._request_redraw()
+
+    def _on_slider_v0(self, val: float) -> None:
+        self.v0 = float(val)
+        self._restart_simulation(rebuild_track=False)
+
+    def _on_slider_L(self, val: float) -> None:
+        self.panjang_L = float(val)
+        self._restart_simulation(rebuild_track=True)
+
+    def _on_slider_mu(self, val: float) -> None:
+        self.mu = float(val)
+        self._restart_simulation(rebuild_track=False)
+
+    def _on_next_track(self, _event) -> None:
+        self.preset_idx = (self.preset_idx + 1) % len(NAMA_PRESET)
+        self._restart_simulation(rebuild_track=True)
+
+    def _on_toggle_pause(self, _event) -> None:
+        self.paused = not self.paused
+        self._pause_rendered = False
+        self.btn_pause.label.set_text("Lanjut" if self.paused else "Pause")
+        self.btn_pause.color = "#FF9F1C" if self.paused else "#06D6A0"
+        self.btn_pause.ax.set_facecolor(self.btn_pause.color)
+        self._sync_visuals(force_text=True)
+        self._request_redraw()
+
+    def _on_reset(self, _event) -> None:
+        self.paused = False
+        self._pause_rendered = False
+        if hasattr(self, "btn_pause"):
+            self.btn_pause.label.set_text("Pause")
+            self.btn_pause.color = "#06D6A0"
+            self.btn_pause.ax.set_facecolor("#06D6A0")
+        self._restart_simulation(rebuild_track=False)
+
+    # -------------------------------------------------------------------------
+    # Pembaruan Frame & Sinkronisasi Visual (Ringan + Blitting)
+    # -------------------------------------------------------------------------
+    def _sync_visuals(self, force_text: bool = False) -> bool:
+        """Memperbarui artist animasi. Mengembalikan True bila batas sumbu harus diperluas."""
+        d = self.physics.last_state if self.physics.last_state else self.physics.energies_kj()
+        need_bg_refresh = False
+
+        # Kereta 3 gerbong lucu
+        self.train.update(self.track, d["s"], self.t_anim, car_scale=self.car_scale)
+
+        # Grafik energi vs waktu (tanpa set_xlim/set_ylim kecuali benar-benar melampaui batas)
+        ht = self.physics.hist_t
+        self.line_ep.set_data(ht, self.physics.hist_ep)
+        self.line_ek.set_data(ht, self.physics.hist_ek)
+        self.line_em.set_data(ht, self.physics.hist_em)
+
+        if ht[-1] > self.energy_t_max * 0.96:
+            self.energy_t_max = max(self.energy_t_max * 1.6, ht[-1] * 1.35)
+            self.ax_energy.set_xlim(0.0, self.energy_t_max)
+            self.line_em0.set_data([0.0, self.energy_t_max], [d["em0_kj"], d["em0_kj"]])
+            need_bg_refresh = True
+
+        # Tinggi diagram batang energi real-time
+        vals = (d["ep_kj"], d["ek_kj"], d["em_kj"], d["w_lost_kj"])
+        if max(vals) > self.bar_y_max * 0.96:
+            self.bar_y_max = max(vals) * 1.28
+            self.ax_bar.set_ylim(0.0, self.bar_y_max)
+            need_bg_refresh = True
+
+        for rect, val in zip(self.bars, vals):
+            rect.set_height(val)
+
+        # Update teks HUD & label angka bar setiap 3 frame (atau paksa saat event penting)
+        update_text = (
+            force_text
+            or (self.frame_count % INTERVAL_UPDATE_TEKS == 0)
+            or self.physics.finished
+            or self.physics.stopped
+            or need_bg_refresh
+        )
+        if update_text:
+            status = "Pause" if self.paused else self.physics.status
+            self.hud_text.set_text(
+                f"t={d['t']:5.2f}s  v={abs(d['v']):5.2f} m/s  h={d['h']:5.2f}m  [{status}]\n"
+                f"Ep={d['ep_kj']:6.2f}  Ek={d['ek_kj']:6.2f}  "
+                f"Em={d['em_kj']:6.2f}  |W|={d['w_lost_kj']:5.2f} kJ"
+            )
+            pad_y = self.bar_y_max * 0.025
+            for rect, lbl, val in zip(self.bars, self.bar_labels, vals):
+                lbl.set_position((rect.get_x() + rect.get_width() / 2.0, val + pad_y))
+                lbl.set_text(f"{val:.1f} kJ")
+            self._text_dirty = True
+
+        return need_bg_refresh
+
+    def advance_frame(self, dt: float = DT_FRAME) -> bool:
+        """Memajukan simulasi satu frame. Mengembalikan True bila background perlu di-cache ulang."""
+        if self.paused:
+            return False
+
+        self.frame_count += 1
+        self.t_anim += dt
+        for cloud in self.clouds:
+            cloud.update(dt)
+        for balloon in self.balloons:
+            balloon.update(self.t_anim, dt)
+
+        need_reset_bg = False
+        if self.physics.finished or self.physics.stopped:
+            self.loop_wait += dt
+            if self.loop_wait >= JEDA_LOOP_DETIK:
+                self.loop_wait = 0.0
+                self.frame_count = 0
+                self.physics.reset()
+                self._configure_static_graph_limits()
+                need_reset_bg = True
+        else:
+            self.physics.step(dt * SKALA_WAKTU)
+
+        need_expand_bg = self._sync_visuals(force_text=need_reset_bg)
+        return need_reset_bg or need_expand_bg
+
+    def blit_frame(self) -> None:
+        """Render ultra-cepat dengan restore_region per-axes dan cache sprite teks HUD."""
+        if self._bg_track is None or self._bg_energy is None or self._bg_bar is None:
+            self._refresh_background()
+
+        canvas = self.fig.canvas
+        ax_t = self.ax_track
+        ax_e = self.ax_energy
+        ax_b = self.ax_bar
+
+        # 1) Pulihkan background statis hanya pada 3 axes animasi
+        canvas.restore_region(self._bg_track)
+        canvas.restore_region(self._bg_energy)
+        canvas.restore_region(self._bg_bar)
+
+        # 2) Gambar awan, balon, dan kereta (tanpa teks HUD dulu)
+        for art in self.track_anim_artists[:-1]:
+            ax_t.draw_artist(art)
+
+        # 3) Teks HUD: rasterize ulang hanya saat berubah (tiap 3 frame), selain itu restore region 0.03 ms!
+        if self._text_dirty or self._hud_region is None:
+            ax_t.draw_artist(self.hud_text)
+            renderer = canvas.get_renderer()
+            hud_bbox = self.hud_text.get_window_extent(renderer).expanded(1.04, 1.12)
+            # Pastikan bbox tidak keluar batas axes
+            clipped = hud_bbox.intersection(hud_bbox, ax_t.bbox)
+            if clipped is not None:
+                self._hud_region = canvas.copy_from_bbox(clipped)
+        else:
+            canvas.restore_region(self._hud_region)
+
+        # 4) Grafik energi live (3 garis saja; Em₀ statis di background)
+        for art in self.energy_anim_artists:
+            ax_e.draw_artist(art)
+
+        # 5) Diagram batang energi live + label angka (label ter-cache tiap 3 frame)
+        for rect in self.bars:
+            ax_b.draw_artist(rect)
+
+        if self._text_dirty or len(self._bar_lbl_regions) != len(self.bar_labels):
+            renderer = canvas.get_renderer()
+            new_regions = []
+            for lbl in self.bar_labels:
+                ax_b.draw_artist(lbl)
+                lb = lbl.get_window_extent(renderer).expanded(1.06, 1.15)
+                cb = lb.intersection(lb, ax_b.bbox)
+                new_regions.append(canvas.copy_from_bbox(cb) if cb is not None else None)
+            self._bar_lbl_regions = new_regions
+        else:
+            for reg in self._bar_lbl_regions:
+                if reg is not None:
+                    canvas.restore_region(reg)
+
+        self._text_dirty = False
+
+        # 6) Blit hanya 3 area axes (tidak menyentuh judul, slider, dan tombol)
+        canvas.blit(ax_t.bbox)
+        canvas.blit(ax_e.bbox)
+        canvas.blit(ax_b.bbox)
+
+    def _on_timer_tick(self) -> None:
+        if self.paused:
+            if not self._pause_rendered:
+                self._pause_rendered = True
+                self.blit_frame()
+            return
+
+        need_refresh = self.advance_frame(DT_FRAME)
+        if need_refresh:
+            self._refresh_background()
+        self.blit_frame()
+
+    def save_snapshot(self, filepath: str, dpi: int = 130) -> None:
+        """Menyimpan gambar PNG lengkap (sementara menonaktifkan animated agar semua objek terlihat)."""
+        self._sync_visuals(force_text=True)
+        prev_states = [art.get_animated() for art in self.all_anim_artists]  # type: ignore[attr-defined]
+        for art in self.all_anim_artists:
+            art.set_animated(False)  # type: ignore[attr-defined]
+        try:
+            self.fig.savefig(filepath, dpi=dpi)
+        finally:
+            for art, st in zip(self.all_anim_artists, prev_states):
+                art.set_animated(st)  # type: ignore[attr-defined]
+            self._invalidate_cache()
+
+    def run(self) -> None:
+        # Render frame awal lengkap & siapkan cache background
+        self._refresh_background()
+        self.blit_frame()
+
+        # Gunakan timer GUI ringan dengan copy_from_bbox / restore_region / blit
+        self._timer = self.fig.canvas.new_timer(interval=int(DT_FRAME * 1000))
+        self._timer.add_callback(self._on_timer_tick)
+        self._timer.start()
+        plt.show()
+
+
+def main() -> None:
+    app = RollerCoasterApp(initial_preset=BENTUK_LINTASAN_AWAL, show_widgets=True)
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
